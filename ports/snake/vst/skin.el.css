@@ -1,0 +1,12 @@
+/* ML-185 Elektron-style artwork: one typeface (Roboto Mono, SIL OFL 1.1, fonts/OFL-RobotoMono.txt), thin rules,
+   black field. Read by tools/html_art.py after its default.css (layout.el.conf: art_css=). */
+@font-face { font-family: "Roboto Mono"; src: url("../../../fonts/RobotoMono.ttf"); font-weight: 100 700; }
+:root { --font: "Roboto Mono", monospace; --title-font: "Roboto Mono", monospace; --shadow: none; }
+text { font-family: "Roboto Mono", monospace; }
+.frame-border { stroke: #262626; stroke-width: 1; fill: none; }
+.frame-rule { display: none; }
+.frame-title { display: none; }
+.box { fill: #000; stroke: #262626; stroke-width: 1; }
+.box-label { fill: #8c8c8c; }
+.seg-tx { font-family: "Roboto Mono", monospace; font-weight: 700; letter-spacing: 0.06em; }
+.seg-sheen, .button-sheen, .knob-sheen { display: none; }

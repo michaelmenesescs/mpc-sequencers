@@ -1,0 +1,32 @@
+{
+ "name": "sting",
+ "vendor": "Citizen Science",
+ "uid": "STG1",
+ "version": 10000,
+ "so": "sting.so",
+ "params": "params.json",
+ "build": {
+  "root": "../../..",
+  "sources": [
+   "ports/sting/src/engine.cpp"
+  ],
+  "cflags": [
+   "-std=gnu++17",
+   "-Iports/sting/src",
+   "-Iports/sting/src/dsp"
+  ],
+  "libs": [
+   "-lm",
+   "-ldl"
+  ]
+ },
+ "defines": {
+  "HAS_LFO_BPM": 1,
+  "HAS_TRANSPORT": 1,
+  "HAS_DISPLAY_REV": 1,
+  "DISPLAY_REV_NO_UPDATE": 0
+ },
+ "layout": "layout.el.conf",
+ "art": "html",
+ "skin_post": "../../../tools/skin_post.py"
+}

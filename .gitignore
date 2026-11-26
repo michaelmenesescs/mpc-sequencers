@@ -1,0 +1,10 @@
+# build output
+ports/*/vst/build/
+dist/
+.build/
+*.o
+*.so
+
+# macOS
+.DS_Store
+._*
