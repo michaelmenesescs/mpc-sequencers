@@ -40,6 +40,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <time.h>
 #include <strings.h>
 #include "engine.h"
 
@@ -111,6 +113,12 @@ typedef struct {
     void *seq;
     int port;
     char port_name[32];
+    /* own clock (see docs/CLOCK.md): the sequencer steps itself on a 1 ms thread, so it keeps running while
+     * MPC processes another track, and it does not depend on the host sending transport. */
+    pthread_t clock;
+    pthread_mutex_t lock;
+    int running, transport_seen, host_bpm_seen, thread_started;
+    double frame_carry;
 } ml_t;
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -247,6 +255,8 @@ static void randomize(ml_t *s) {
 }
 
 /* --- engine interface --- */
+static void *clock_thread(void *arg);
+
 static void *create(const char *dir) {
     (void)dir;
     static int instances;
@@ -272,13 +282,22 @@ static void *create(const char *dir) {
         s->seq = NULL;
         snprintf(s->port_name, sizeof s->port_name, "no MIDI port");
     }
+    /* the sequencer's own clock: from here on it runs whether or not MPC processes this track */
+    pthread_mutex_init(&s->lock, NULL);
+    s->running = 1;
+    s->thread_started = pthread_create(&s->clock, NULL, clock_thread, s) == 0;
     return s;
 }
 
 static void destroy(void *p) {
     ml_t *s = p;
     if (!s) return;
+    s->running = 0;
+    if (s->thread_started) pthread_join(s->clock, NULL);
+    pthread_mutex_lock(&s->lock);
     note_off(s);
+    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_destroy(&s->lock);
     if (s->seq) A.close(s->seq);
     free(s);
 }
@@ -323,8 +342,17 @@ static int stage_key(const char *k, const char *pre, int *st) {
     return 1;
 }
 
+static void set_param_unlocked(ml_t *s, const char *k, const char *v);
+
 static void set_param(void *p, const char *k, const char *v) {
     ml_t *s = p;
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    set_param_unlocked(s, k, v);
+    pthread_mutex_unlock(&s->lock);
+}
+
+static void set_param_unlocked(ml_t *s, const char *k, const char *v) {
     int st, i;
     if (stage_key(k, "pitch", &st)) s->pitch[st] = clampi(atoi(v), 0, 21);
     else if (stage_key(k, "pulses", &st)) s->pulses[st] = clampi(atoi(v), 1, 8);
@@ -344,8 +372,9 @@ static void set_param(void *p, const char *k, const char *v) {
     else if (!strcmp(k, "swing")) s->swing = clampi(atoi(v), 0, 75);
     else if (!strcmp(k, "randomize")) { if (atof(v) > 0.5) { randomize(s); s->display_rev++; } }
     else if (!strcmp(k, "state")) set_state(s, v);
-    else if (!strcmp(k, "lfo_bpm")) { double b = atof(v); if (b > 1) s->bpm = b; }
+    else if (!strcmp(k, "lfo_bpm")) { double b = atof(v); if (b > 1) { s->bpm = b; s->host_bpm_seen = 1; } }
     else if (!strcmp(k, "transport")) {
+        s->transport_seen = 1;
         if (v[0] == '1') start(s);
         else { s->playing = 0; note_off(s); }
     }
@@ -386,9 +415,9 @@ static int get_param(void *p, const char *k, char *b, int n) {
     return 0;
 }
 
-static void render(void *p, int16_t *out, int frames) {
-    ml_t *s = p;
-    memset(out, 0, (size_t)frames * 4);
+/* advance the sequencer by `frames` sample-frames. Called ONLY from the clock thread, so the sequencer
+ * state (pos / next_* / off_at / cur_note) has a single owner. */
+static void advance(ml_t *s, int frames) {
     if (!s->playing) return;
     double end = s->pos + frames;
     while (1) {
@@ -402,6 +431,42 @@ static void render(void *p, int16_t *out, int frames) {
         else pulse(s);
     }
     s->pos = end;
+}
+
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static void *clock_thread(void *arg) {
+    ml_t *s = (ml_t *)arg;
+    double last = now_s();
+    while (1) {
+        struct timespec ts = {0, 1000000L};
+        nanosleep(&ts, NULL);
+        double t = now_s(), dt = t - last;
+        last = t;
+        if (!s->running) break;
+        if (dt <= 0 || dt > 0.25) continue;                 /* a stall: skip it rather than burst */
+        double ff = dt * 44100.0 + s->frame_carry;
+        int frames = (int)ff;
+        s->frame_carry = ff - frames;
+        if (frames <= 0) continue;
+        pthread_mutex_lock(&s->lock);
+        if (!s->transport_seen) s->playing = 1;             /* no transport from the host: free-run */
+        for (int done = 0; done < frames; done += 256)
+            advance(s, frames - done > 256 ? 256 : frames - done);
+        pthread_mutex_unlock(&s->lock);
+    }
+    return NULL;
+}
+
+/* MPC calls this for every audio block while the track is processed; the audio is silent (a generator).
+ * The timing does not live here any more - the clock thread owns it. */
+static void render(void *p, int16_t *out, int frames) {
+    (void)p;
+    memset(out, 0, (size_t)frames * 4);
 }
 
 static const mpc_engine_t ENGINE = {create, destroy, midi, set_param, get_param, render, NULL};

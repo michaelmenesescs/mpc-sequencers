@@ -44,11 +44,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <pthread.h>
+#include <time.h>
 
 extern "C" {
 #include "engine.h"
 } /* the wrapper is C: its declaration of mpc_engine() needs C linkage too */
 #include "dsp/Generator.hpp"
+
+#ifdef SEQ_DEBUG
+static long g_blocks, g_notes, g_transport, g_tempo;
+#endif
 
 #define SR 44100.0
 #define MAXSTEPS 32
@@ -112,11 +118,18 @@ typedef struct {
     /* sequencer state */
     double bpm, pos, next_step, off_at;
     int playing, step_idx, cur_note, display_rev;
+    double frame_carry;
     uint32_t rng;
     /* ALSA */
     void *seq;
     int port;
     char port_name[32];
+    /* own clock: the sequencer runs on its OWN thread, so it keeps playing while MPC processes another
+     * track (or does not call render() at all). host_bpm_seen / transport_seen say whether the wrapper has
+     * ever given us tempo / transport; without transport we free-run, like a DAW's session view. */
+    pthread_t clock;
+    pthread_mutex_t lock;
+    int running, transport_seen, host_bpm_seen, thread_started;
 } sting_t;
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -158,6 +171,9 @@ static void send(sting_t *s, int type, int note, int vel) {
     ev.data.note.channel = (unsigned char)((s->chan - 1) & 15);
     ev.data.note.note = (unsigned char)note;
     ev.data.note.velocity = (unsigned char)vel;
+#ifdef SEQ_DEBUG
+    g_notes++;
+#endif
     A.out(s->seq, &ev);
 }
 
@@ -213,6 +229,8 @@ static void start(sting_t *s) {
 }
 
 /* --- engine interface --- */
+static void *clock_thread(void *arg);
+
 static void *create(const char *dir) {
     (void)dir;
     static int instances;
@@ -235,13 +253,22 @@ static void *create(const char *dir) {
         s->seq = NULL;
         snprintf(s->port_name, sizeof s->port_name, "no MIDI port");
     }
+    /* the sequencer's own clock: from here on it runs whether or not MPC processes this track */
+    pthread_mutex_init(&s->lock, NULL);
+    s->running = 1;
+    s->thread_started = pthread_create(&s->clock, NULL, clock_thread, s) == 0;
     return s;
 }
 
 static void destroy(void *p) {
     sting_t *s = (sting_t *)p;
     if (!s) return;
+    s->running = 0;
+    if (s->thread_started) pthread_join(s->clock, NULL);
+    pthread_mutex_lock(&s->lock);
     note_off(s);
+    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_destroy(&s->lock);
     if (s->seq) A.close(s->seq);
     free(s);
 }
@@ -278,8 +305,17 @@ static void set_state(sting_t *s, const char *str) {
     s->display_rev++;
 }
 
+static void set_param_unlocked(sting_t *s, const char *k, const char *v);
+
 static void set_param(void *p, const char *k, const char *v) {
     sting_t *s = (sting_t *)p;
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    set_param_unlocked(s, k, v);
+    pthread_mutex_unlock(&s->lock);
+}
+
+static void set_param_unlocked(sting_t *s, const char *k, const char *v) {
     int i, regen = 0;
     if (!strcmp(k, "seed")) { int nv = clampi(atoi(v), 0, 999999); regen = nv != s->seed; s->seed = nv; }
     else if (!strcmp(k, "steps")) s->steps = clampi(atoi(v), 1, MAXSTEPS);
@@ -298,8 +334,16 @@ static void set_param(void *p, const char *k, const char *v) {
     else if (!strcmp(k, "accent_vel")) s->accvel = clampi(atoi(v), 1, 127);
     else if (!strcmp(k, "regenerate")) { if (atof(v) > 0.5) { s->seed = (int)(rnd(s) % 1000000u); regen = 1; } }
     else if (!strcmp(k, "state")) set_state(s, v);
-    else if (!strcmp(k, "lfo_bpm")) { double b = atof(v); if (b > 1) s->bpm = b; }
+    else if (!strcmp(k, "lfo_bpm")) { double b = atof(v); if (b > 1) { s->bpm = b; s->host_bpm_seen = 1; }
+#ifdef SEQ_DEBUG
+        g_tempo++;
+#endif
+    }
     else if (!strcmp(k, "transport")) {
+        s->transport_seen = 1;
+#ifdef SEQ_DEBUG
+        g_transport++;
+#endif
         if (v[0] == '1') start(s);
         else { s->playing = 0; note_off(s); }
     }
@@ -330,9 +374,26 @@ static int get_param(void *p, const char *k, char *b, int n) {
     return 0;
 }
 
-static void render(void *p, int16_t *out, int frames) {
-    sting_t *s = (sting_t *)p;
-    memset(out, 0, (size_t)frames * 4);
+
+/* ---- diagnostic build only (vst.json defines SEQ_DEBUG=1): proves whether MPC calls process() and
+ * whether it ever sends transport / tempo. Never part of a release. ---- */
+#ifdef SEQ_DEBUG
+#include <stdio.h>
+static void diag(const sting_t *s) {
+    static long last = -1000;
+    if (g_blocks - last < 300) return;
+    last = g_blocks;
+    FILE *f = fopen("/tmp/sting-diag.log", "a");
+    if (!f) return;
+    fprintf(f, "blocks=%ld playing=%d bpm=%.1f pos=%.1f notes=%ld transport_msgs=%ld tempo_msgs=%ld port=%d seq=%p\n",
+            g_blocks, s->playing, s->bpm, s->pos, g_notes, g_transport, g_tempo, s->port, s->seq);
+    fclose(f);
+}
+#endif
+
+/* advance the sequencer by `frames` sample-frames. Called ONLY from the clock thread, so all of the
+ * sequencer state (pos / next_step / off_at / cur_note) has a single owner. */
+static void advance(sting_t *s, int frames) {
     if (!s->playing) return;
     double end = s->pos + frames;
     while (1) {
@@ -346,6 +407,52 @@ static void render(void *p, int16_t *out, int frames) {
         else step(s);
     }
     s->pos = end;
+}
+
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+/* one thread per instance: 1 ms granularity (a note lands within ~0.04 of a 1/16 at 120 BPM), and it
+ * never blocks on MPC: the MIDI goes out through our own ALSA port. */
+static void *clock_thread(void *arg) {
+    sting_t *s = (sting_t *)arg;
+    double last = now_s();
+    long ticks = 0;
+    while (1) {
+        struct timespec ts = {0, 1000000L};
+        nanosleep(&ts, NULL);
+        double t = now_s(), dt = t - last;
+        last = t;
+        if (!s->running) break;
+        if (dt <= 0 || dt > 0.25) continue;              /* a stall (device sleep, load spike): skip it */
+        double frames_f = dt * 44100.0 + s->frame_carry;
+        int frames = (int)frames_f;
+        s->frame_carry = frames_f - frames;
+        if (frames <= 0) continue;
+        pthread_mutex_lock(&s->lock);
+        if (!s->transport_seen) s->playing = 1;          /* the host gave us no transport: free-run */
+        for (int done = 0; done < frames; done += 256)   /* bounded chunks keep a long dt responsive */
+            advance(s, frames - done > 256 ? 256 : frames - done);
+        pthread_mutex_unlock(&s->lock);
+#ifdef SEQ_DEBUG
+        if (++ticks % 1000 == 0) diag(s);     /* heartbeat even when MPC never calls render() */
+#endif
+    }
+    return NULL;
+}
+
+/* MPC calls this per audio block while the track is being processed; the audio itself is silent (a
+ * generator). The sequencer does not need it — the clock thread owns the timing. */
+static void render(void *p, int16_t *out, int frames) {
+    (void)p;
+    memset(out, 0, (size_t)frames * 4);
+#ifdef SEQ_DEBUG
+    g_blocks++;
+    if (g_blocks % 300 == 0) diag((sting_t *)p);
+#endif
 }
 
 static const mpc_engine_t ENGINE = {create, destroy, midi, set_param, get_param, render, NULL};
